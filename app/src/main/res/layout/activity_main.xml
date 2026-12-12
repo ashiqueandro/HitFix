@@ -37,18 +37,26 @@
         android:textSize="12sp" />
 
     <androidx.appcompat.widget.SwitchCompat
-        android:id="@+id/netSwitch"
+        android:id="@+id/fqCodelSwitch"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="200dp"
-        android:text="Enable"
+        android:layout_marginTop="96dp"
+        android:text="FQ-codel method"
+        android:textSize="16sp" />
+
+    <androidx.appcompat.widget.SwitchCompat
+        android:id="@+id/txqueuelenSwitch"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:text="txque method"
         android:textSize="16sp" />
 
     <TextView
         android:id="@+id/statusText"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="16dp"
+        android:layout_marginTop="24dp"
         android:gravity="center"
         android:textSize="14sp" />
 

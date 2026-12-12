@@ -14,6 +14,12 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
+    private enum class Mode {
+        NONE,
+        FQ_CODEL,
+        TXQUEUELEN
+    }
+
     private val mobileIfaces = listOf(
         "rmnet_data0", "rmnet_data1", "rmnet_data2",
         "rmnet_data3", "rmnet_data4", "rmnet_data5", "rmnet_data6"
@@ -25,7 +31,8 @@ class MainActivity : AppCompatActivity() {
         "Note: Download speeds might be lowered. Disable it after gaming, or uninstall & reboot to reinstate phone."
     private val disabledNote = "Disabled — Not Optimised."
 
-    private lateinit var sw: SwitchCompat
+    private lateinit var fqCodelSwitch: SwitchCompat
+    private lateinit var txqueuelenSwitch: SwitchCompat
     private lateinit var status: TextView
     private lateinit var upiCopyText: TextView
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -103,77 +110,71 @@ class MainActivity : AppCompatActivity() {
         return minOf(observedMtu, 1480)
     }
 
-    private fun isOn(): Boolean {
-        val active = detectActiveInterface() ?: return false
-        val (ok, out) = runSu(
-            "tc qdisc show dev $active 2>/dev/null; echo '---'; cat /sys/class/net/$active/mtu 2>/dev/null"
-        )
-        if (!ok) return false
-        val sections = out.split("---")
-        val qdiscInfo = sections.getOrElse(0) { "" }
-        val currentMtu = sections.getOrElse(1) { "" }.trim().toIntOrNull() ?: return false
-        return qdiscInfo.contains("fq_codel") && currentMtu <= 1480
+    private fun parseValueMap(raw: String?): MutableMap<String, Int> {
+        val map = mutableMapOf<String, Int>()
+        raw?.lines()?.forEach { line ->
+            val parts = line.trim().split(Regex("\\s+"))
+            if (parts.size == 2) {
+                val value = parts[1].toIntOrNull()
+                if (value != null) {
+                    map[parts[0]] = value
+                }
+            }
+        }
+        return map
     }
 
-    private fun applyOn() {
+    private fun saveOriginalMtuIfNeeded(activeIface: String, targetMtu: Int) {
         val prefs = getSharedPreferences("net", Context.MODE_PRIVATE)
-        val activeIface = detectActiveInterface() ?: return
-        val targetMtu = resolveTargetMtu(activeIface)
-
         val (_, origOut) = runSu(
             "if [ -d /sys/class/net/$activeIface ]; then " +
                     "echo \"$activeIface \$(cat /sys/class/net/$activeIface/mtu)\"; fi"
         )
         val origLine = origOut.lines()
             .map { it.trim() }
-            .firstOrNull { Regex("^\\S+ \\d+$").matches(it) }
+            .firstOrNull { Regex("^\\S+ \\d+$").matches(it) } ?: return
 
-        if (origLine != null) {
-            val parts = origLine.split(" ")
-            val origMtu = parts[1].toIntOrNull()
-            val savedMap = prefs.getString("orig_mtu_map", "")
-                ?.lines()
-                ?.mapNotNull { line ->
-                    val p = line.trim().split(" ")
-                    if (p.size == 2) p[0] to line.trim() else null
-                }
-                ?.toMap()
-                ?.toMutableMap()
-                ?: mutableMapOf()
+        val parts = origLine.split(" ")
+        val origMtu = parts[1].toIntOrNull() ?: return
+        val savedMap = parseValueMap(prefs.getString("orig_mtu_map", ""))
 
-            if (!savedMap.containsKey(activeIface) && origMtu != null && origMtu > targetMtu) {
-                savedMap[activeIface] = origLine
-                prefs.edit().putString("orig_mtu_map", savedMap.values.joinToString("\n")).apply()
-            }
+        if (!savedMap.containsKey(activeIface) && origMtu > targetMtu) {
+            savedMap[activeIface] = origMtu
+            val serialized = savedMap.entries.joinToString("\n") { "${it.key} ${it.value}" }
+            prefs.edit().putString("orig_mtu_map", serialized).apply()
         }
-
-        val allIfacesStr = allIfaces.joinToString(" ")
-        runSu(
-            "for i in $allIfacesStr; do [ -d /sys/class/net/\$i ] && " +
-                    "tc qdisc replace dev \$i root fq_codel limit 100 target 500us interval 5ms quantum 300 noecn 2>/dev/null; done; " +
-                    "if [ -d /sys/class/net/$activeIface ]; then " +
-                    "ip link set dev $activeIface mtu $targetMtu; fi"
-        )
     }
 
-    private fun applyOff() {
+    private fun saveOriginalTxqIfNeeded(activeIface: String, targetTxq: Int = 100) {
         val prefs = getSharedPreferences("net", Context.MODE_PRIVATE)
-        val allIfacesStr = allIfaces.joinToString(" ")
-        runSu(
-            "for i in $allIfacesStr; do [ -d /sys/class/net/\$i ] && tc qdisc del dev \$i root 2>/dev/null; done"
+        val (_, origOut) = runSu(
+            "if [ -f /sys/class/net/$activeIface/tx_queue_len ]; then " +
+                    "echo \"$activeIface \$(cat /sys/class/net/$activeIface/tx_queue_len)\"; fi"
         )
+        val origLine = origOut.lines()
+            .map { it.trim() }
+            .firstOrNull { Regex("^\\S+ \\d+$").matches(it) } ?: return
 
+        val parts = origLine.split(" ")
+        val origTxq = parts[1].toIntOrNull() ?: return
+        val savedMap = parseValueMap(prefs.getString("orig_txq_map", ""))
+
+        if (!savedMap.containsKey(activeIface) && origTxq != targetTxq) {
+            savedMap[activeIface] = origTxq
+            val serialized = savedMap.entries.joinToString("\n") { "${it.key} ${it.value}" }
+            prefs.edit().putString("orig_txq_map", serialized).apply()
+        }
+    }
+
+    private fun restoreSavedMtu() {
+        val prefs = getSharedPreferences("net", Context.MODE_PRIVATE)
         val restoredIfaces = mutableSetOf<String>()
-        val savedMapStr = prefs.getString("orig_mtu_map", null)
-        if (!savedMapStr.isNullOrBlank()) {
-            savedMapStr.lines().forEach { line ->
-                val parts = line.trim().split(" ")
-                if (parts.size == 2) {
-                    val iface = parts[0]
-                    val mtu = parts[1]
-                    runSu("if [ -d /sys/class/net/$iface ]; then ip link set dev $iface mtu $mtu; fi")
-                    restoredIfaces.add(iface)
-                }
+        val savedMap = parseValueMap(prefs.getString("orig_mtu_map", null))
+
+        if (savedMap.isNotEmpty()) {
+            savedMap.forEach { (iface, mtu) ->
+                runSu("if [ -d /sys/class/net/$iface ]; then ip link set dev $iface mtu $mtu; fi")
+                restoredIfaces.add(iface)
             }
             prefs.edit().remove("orig_mtu_map").apply()
         }
@@ -195,17 +196,128 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun restoreSavedTxq() {
+        val prefs = getSharedPreferences("net", Context.MODE_PRIVATE)
+        val restoredIfaces = mutableSetOf<String>()
+        val savedMap = parseValueMap(prefs.getString("orig_txq_map", null))
+
+        if (savedMap.isNotEmpty()) {
+            savedMap.forEach { (iface, txq) ->
+                runSu(
+                    "if [ -d /sys/class/net/$iface ]; then " +
+                            "ip link set dev $iface txqueuelen $txq; fi"
+                )
+                restoredIfaces.add(iface)
+            }
+            prefs.edit().remove("orig_txq_map").apply()
+        }
+
+        val activeIface = detectActiveInterface()
+        val fallbackTargets = (allIfaces + listOfNotNull(activeIface))
+            .distinct()
+            .filterNot { it in restoredIfaces }
+
+        if (fallbackTargets.isNotEmpty()) {
+            val targetsStr = fallbackTargets.joinToString(" ")
+            runSu(
+                "for i in $targetsStr; do " +
+                        "if [ -f /sys/class/net/\$i/tx_queue_len ]; then " +
+                        "cur=\$(cat /sys/class/net/\$i/tx_queue_len 2>/dev/null); " +
+                        "[ -n \"\$cur\" ] && [ \"\$cur\" -eq 100 ] && ip link set dev \$i txqueuelen 1000; " +
+                        "fi; done"
+            )
+        }
+    }
+
+    private fun activeMode(): Mode {
+        val active = detectActiveInterface() ?: return Mode.NONE
+        val (ok, out) = runSu(
+            "tc qdisc show dev $active 2>/dev/null; echo '---'; " +
+                    "cat /sys/class/net/$active/mtu 2>/dev/null; echo '---'; " +
+                    "cat /sys/class/net/$active/tx_queue_len 2>/dev/null"
+        )
+        if (!ok) return Mode.NONE
+        val sections = out.split("---")
+        val qdiscInfo = sections.getOrElse(0) { "" }
+        val currentMtu = sections.getOrElse(1) { "" }.trim().toIntOrNull() ?: return Mode.NONE
+        val currentTxq = sections.getOrElse(2) { "" }.trim().toIntOrNull()
+
+        if (currentMtu > 1480) return Mode.NONE
+        if (qdiscInfo.contains("fq_codel")) return Mode.FQ_CODEL
+        if (currentTxq == 100) return Mode.TXQUEUELEN
+        return Mode.NONE
+    }
+
+    private fun applyFqCodel() {
+        val activeIface = detectActiveInterface() ?: return
+        val targetMtu = resolveTargetMtu(activeIface)
+        saveOriginalMtuIfNeeded(activeIface, targetMtu)
+
+        val allIfacesStr = allIfaces.joinToString(" ")
+        runSu(
+            "for i in $allIfacesStr; do [ -d /sys/class/net/\$i ] && " +
+                    "tc qdisc replace dev \$i root fq_codel limit 100 target 500us interval 5ms quantum 300 noecn 2>/dev/null; done; " +
+                    "if [ -d /sys/class/net/$activeIface ]; then " +
+                    "ip link set dev $activeIface mtu $targetMtu; fi"
+        )
+    }
+
+    private fun applyTxqueuelen() {
+        val activeIface = detectActiveInterface() ?: return
+        val targetMtu = resolveTargetMtu(activeIface)
+        saveOriginalMtuIfNeeded(activeIface, targetMtu)
+        saveOriginalTxqIfNeeded(activeIface, 100)
+
+        val allIfacesStr = allIfaces.joinToString(" ")
+        runSu(
+            "for i in $allIfacesStr; do [ -d /sys/class/net/\$i ] && " +
+                    "tc qdisc del dev \$i root 2>/dev/null; done; " +
+                    "if [ -d /sys/class/net/$activeIface ]; then " +
+                    "ip link set dev $activeIface mtu $targetMtu txqueuelen 100; fi"
+        )
+    }
+
+    private fun applyOff() {
+        val allIfacesStr = allIfaces.joinToString(" ")
+        runSu(
+            "for i in $allIfacesStr; do [ -d /sys/class/net/\$i ] && tc qdisc del dev \$i root 2>/dev/null; done"
+        )
+        restoreSavedMtu()
+        restoreSavedTxq()
+    }
+
     private fun copyUpiToClipboard() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Donate UPI ID", donateUpiId))
         Toast.makeText(this, "UPI ID copied", Toast.LENGTH_SHORT).show()
     }
 
+    private fun setSwitchesEnabled(enabled: Boolean) {
+        fqCodelSwitch.isEnabled = enabled
+        txqueuelenSwitch.isEnabled = enabled
+    }
+
+    private fun syncUiWithMode(mode: Mode) {
+        fqCodelSwitch.setOnCheckedChangeListener(null)
+        txqueuelenSwitch.setOnCheckedChangeListener(null)
+
+        fqCodelSwitch.isChecked = mode == Mode.FQ_CODEL
+        txqueuelenSwitch.isChecked = mode == Mode.TXQUEUELEN
+
+        setSwitchesEnabled(true)
+        status.text = if (mode != Mode.NONE) enabledNote else disabledNote
+
+        fqCodelSwitch.setOnCheckedChangeListener(fqCodelListener)
+        txqueuelenSwitch.setOnCheckedChangeListener(txqueuelenListener)
+    }
+
     private fun showNoRootDialog() {
         if (isFinishing || isDestroyed) return
-        sw.setOnCheckedChangeListener(null)
-        sw.isChecked = false
-        sw.isEnabled = false
+        fqCodelSwitch.setOnCheckedChangeListener(null)
+        txqueuelenSwitch.setOnCheckedChangeListener(null)
+        fqCodelSwitch.isChecked = false
+        txqueuelenSwitch.isChecked = false
+        setSwitchesEnabled(false)
         status.text = "No root access"
 
         AlertDialog.Builder(this)
@@ -218,31 +330,46 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshState() {
         ioExecutor.execute {
-            val on = isOn()
+            val mode = activeMode()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                sw.setOnCheckedChangeListener(null)
-                sw.isChecked = on
-                sw.isEnabled = true
-                sw.setOnCheckedChangeListener(toggleListener)
-                status.text = if (on) enabledNote else disabledNote
+                syncUiWithMode(mode)
             }
         }
     }
 
-    private val toggleListener: CompoundButton.OnCheckedChangeListener =
+    private val fqCodelListener: CompoundButton.OnCheckedChangeListener =
         CompoundButton.OnCheckedChangeListener { _, isChecked ->
-            sw.isEnabled = false
+            setSwitchesEnabled(false)
+            if (isChecked) {
+                txqueuelenSwitch.setOnCheckedChangeListener(null)
+                txqueuelenSwitch.isChecked = false
+                txqueuelenSwitch.setOnCheckedChangeListener(txqueuelenListener)
+            }
             ioExecutor.execute {
-                if (isChecked) applyOn() else applyOff()
-                val on = isOn()
+                if (isChecked) applyFqCodel() else applyOff()
+                val mode = activeMode()
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    sw.setOnCheckedChangeListener(null)
-                    sw.isChecked = on
-                    sw.isEnabled = true
-                    sw.setOnCheckedChangeListener(toggleListener)
-                    status.text = if (on) enabledNote else disabledNote
+                    syncUiWithMode(mode)
+                }
+            }
+        }
+
+    private val txqueuelenListener: CompoundButton.OnCheckedChangeListener =
+        CompoundButton.OnCheckedChangeListener { _, isChecked ->
+            setSwitchesEnabled(false)
+            if (isChecked) {
+                fqCodelSwitch.setOnCheckedChangeListener(null)
+                fqCodelSwitch.isChecked = false
+                fqCodelSwitch.setOnCheckedChangeListener(fqCodelListener)
+            }
+            ioExecutor.execute {
+                if (isChecked) applyTxqueuelen() else applyOff()
+                val mode = activeMode()
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    syncUiWithMode(mode)
                 }
             }
         }
@@ -251,13 +378,14 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        sw = findViewById(R.id.netSwitch)
+        fqCodelSwitch = findViewById(R.id.fqCodelSwitch)
+        txqueuelenSwitch = findViewById(R.id.txqueuelenSwitch)
         status = findViewById(R.id.statusText)
         upiCopyText = findViewById(R.id.upiCopyText)
 
         upiCopyText.setOnClickListener { copyUpiToClipboard() }
 
-        sw.isEnabled = false
+        setSwitchesEnabled(false)
         status.text = "Checking root access..."
 
         ioExecutor.execute {
