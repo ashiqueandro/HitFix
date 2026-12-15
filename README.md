@@ -2,9 +2,9 @@
 A low-latency network optimization tool for **rooted Android** devices.
 
 ## Features
-**Both method toggle, active-interface telemetry added
-**FQ-codel method:** Applies `fq_codel` queuing discipline and caps interface MTU on active Wi-Fi/mobile interfaces.
-**txque method:** Sets `txqueuelen 100` and caps interface MTU  for lower transmit queue latency.
+- **Both method toggle, active-interface telemetry added
+- **FQ-codel method:** Applies `fq_codel` queuing discipline and caps interface MTU on active Wi-Fi/mobile interfaces.
+- **txque method:** Sets `txqueuelen 100` and caps interface MTU  for lower transmit queue latency.
 - **Dynamic MTU Capping**: Adjusts active-connection MTU (capped at `1500`) via `ip link set` to help prevent packet fragmentation on connections with lower effective path MTU.
 - **Dual-SIM & Interface Restoration**: Handles active interfaces—including secondary/dual-SIM cellular interfaces (`rmnet_data*`)—and restores default MTU values when disabled.
 - **Root Access Check**: Verifies root availability on launch before enabling network controls.
