@@ -14,10 +14,11 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
-    private enum class Mode {
+    private enum class NetMode {
         NONE,
         FQ_CODEL,
-        TXQUEUELEN
+        TXQUEUELEN,
+        BOTH
     }
 
     private val mobileIfaces = listOf(
@@ -33,8 +34,10 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var fqCodelSwitch: SwitchCompat
     private lateinit var txqueuelenSwitch: SwitchCompat
+    private lateinit var bothNetSwitch: SwitchCompat
     private lateinit var status: TextView
     private lateinit var upiCopyText: TextView
+
     private val ioExecutor = Executors.newSingleThreadExecutor()
 
     private fun runSu(cmd: String): Pair<Boolean, String> {
@@ -91,6 +94,23 @@ class MainActivity : AppCompatActivity() {
             if (oper == "up" || carr == "1") return iface
         }
         return stateMap.keys.firstOrNull()
+    }
+
+    private fun getActiveInterfaceTelemetry(): String {
+        val active = detectActiveInterface() ?: return "Interface: None (Disconnected)"
+        val (_, out) = runSu(
+            "mtu=\$(cat /sys/class/net/$active/mtu 2>/dev/null); " +
+                    "txq=\$(cat /sys/class/net/$active/tx_queue_len 2>/dev/null); " +
+                    "if [ -z \"\$txq\" ]; then " +
+                    "txq=\$(ip -o link show dev $active 2>/dev/null | sed -n 's/.*qlen \\([0-9]\\+\\).*/\\1/p' | head -n 1); " +
+                    "fi; " +
+                    "echo \"\$mtu|\$txq\""
+        )
+        val rawLine = out.lines().firstOrNull { it.contains("|") }?.trim().orEmpty()
+        val parts = rawLine.split("|")
+        val mtu = parts.getOrElse(0) { "" }.trim().ifEmpty { "N/A" }
+        val txq = parts.getOrElse(1) { "" }.trim().ifEmpty { "N/A" }
+        return "$active | MTU: $mtu | txqueuelen: $txq"
     }
 
     private fun resolveTargetMtu(activeIface: String): Int {
@@ -198,60 +218,49 @@ class MainActivity : AppCompatActivity() {
 
     private fun restoreSavedTxq() {
         val prefs = getSharedPreferences("net", Context.MODE_PRIVATE)
-        val restoredIfaces = mutableSetOf<String>()
-        val savedMap = parseValueMap(prefs.getString("orig_txq_map", null))
-
-        if (savedMap.isNotEmpty()) {
-            savedMap.forEach { (iface, txq) ->
-                runSu(
-                    "if [ -d /sys/class/net/$iface ]; then " +
-                            "ip link set dev $iface txqueuelen $txq; fi"
-                )
-                restoredIfaces.add(iface)
-            }
-            prefs.edit().remove("orig_txq_map").apply()
-        }
+        prefs.edit().remove("orig_txq_map").apply()
 
         val activeIface = detectActiveInterface()
-        val fallbackTargets = (allIfaces + listOfNotNull(activeIface))
-            .distinct()
-            .filterNot { it in restoredIfaces }
+        val targets = (allIfaces + listOfNotNull(activeIface)).distinct()
 
-        if (fallbackTargets.isNotEmpty()) {
-            val targetsStr = fallbackTargets.joinToString(" ")
+        if (targets.isNotEmpty()) {
+            val targetsStr = targets.joinToString(" ")
             runSu(
                 "for i in $targetsStr; do " +
                         "if [ -f /sys/class/net/\$i/tx_queue_len ]; then " +
-                        "cur=\$(cat /sys/class/net/\$i/tx_queue_len 2>/dev/null); " +
-                        "[ -n \"\$cur\" ] && [ \"\$cur\" -eq 100 ] && ip link set dev \$i txqueuelen 1000; " +
+                        "ip link set dev \$i txqueuelen 1000 2>/dev/null; " +
                         "fi; done"
             )
         }
     }
 
-    private fun activeMode(): Mode {
-        val active = detectActiveInterface() ?: return Mode.NONE
+    private fun activeNetMode(): NetMode {
+        val active = detectActiveInterface() ?: return NetMode.NONE
         val (ok, out) = runSu(
             "tc qdisc show dev $active 2>/dev/null; echo '---'; " +
-                    "cat /sys/class/net/$active/mtu 2>/dev/null; echo '---'; " +
                     "cat /sys/class/net/$active/tx_queue_len 2>/dev/null"
         )
-        if (!ok) return Mode.NONE
+        if (!ok) return NetMode.NONE
         val sections = out.split("---")
         val qdiscInfo = sections.getOrElse(0) { "" }
-        val currentMtu = sections.getOrElse(1) { "" }.trim().toIntOrNull() ?: return Mode.NONE
-        val currentTxq = sections.getOrElse(2) { "" }.trim().toIntOrNull()
+        val currentTxq = sections.getOrElse(1) { "" }.trim().toIntOrNull()
 
-        if (currentMtu > 1480) return Mode.NONE
-        if (qdiscInfo.contains("fq_codel")) return Mode.FQ_CODEL
-        if (currentTxq == 100) return Mode.TXQUEUELEN
-        return Mode.NONE
+        val hasFqCodel = qdiscInfo.contains("fq_codel")
+        val hasTxq100 = currentTxq == 100
+
+        return when {
+            hasFqCodel && hasTxq100 -> NetMode.BOTH
+            hasFqCodel -> NetMode.FQ_CODEL
+            hasTxq100 -> NetMode.TXQUEUELEN
+            else -> NetMode.NONE
+        }
     }
 
     private fun applyFqCodel() {
         val activeIface = detectActiveInterface() ?: return
         val targetMtu = resolveTargetMtu(activeIface)
         saveOriginalMtuIfNeeded(activeIface, targetMtu)
+        restoreSavedTxq()
 
         val allIfacesStr = allIfaces.joinToString(" ")
         runSu(
@@ -277,13 +286,43 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun applyOff() {
+    private fun applyBothNet() {
+        val activeIface = detectActiveInterface() ?: return
+        val targetMtu = resolveTargetMtu(activeIface)
+        saveOriginalMtuIfNeeded(activeIface, targetMtu)
+        saveOriginalTxqIfNeeded(activeIface, 100)
+
+        val prefs = getSharedPreferences("net", Context.MODE_PRIVATE)
+        if (!prefs.contains("orig_tcp_cc")) {
+            val (_, curCcOut) = runSu("sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null")
+            val curCc = curCcOut.lines().firstOrNull()?.trim().orEmpty()
+            if (curCc.isNotEmpty() && curCc != "bbr") {
+                prefs.edit().putString("orig_tcp_cc", curCc).apply()
+            }
+        }
+
+        val allIfacesStr = allIfaces.joinToString(" ")
+        runSu(
+            "for i in $allIfacesStr; do [ -d /sys/class/net/\$i ] && " +
+                    "tc qdisc replace dev \$i root fq_codel limit 100 target 500us interval 5ms quantum 300 noecn 2>/dev/null; done; " +
+                    "if [ -d /sys/class/net/$activeIface ]; then " +
+                    "ip link set dev $activeIface mtu $targetMtu txqueuelen 100; fi; " +
+                    "sysctl -w net.ipv4.tcp_congestion_control=bbr 2>/dev/null"
+        )
+    }
+
+    private fun applyNetOff() {
         val allIfacesStr = allIfaces.joinToString(" ")
         runSu(
             "for i in $allIfacesStr; do [ -d /sys/class/net/\$i ] && tc qdisc del dev \$i root 2>/dev/null; done"
         )
         restoreSavedMtu()
         restoreSavedTxq()
+
+        val prefs = getSharedPreferences("net", Context.MODE_PRIVATE)
+        val origCc = prefs.getString("orig_tcp_cc", null)?.takeIf { it.isNotBlank() } ?: "cubic"
+        runSu("sysctl -w net.ipv4.tcp_congestion_control=$origCc 2>/dev/null")
+        prefs.edit().remove("orig_tcp_cc").apply()
     }
 
     private fun copyUpiToClipboard() {
@@ -292,32 +331,49 @@ class MainActivity : AppCompatActivity() {
         Toast.makeText(this, "UPI ID copied", Toast.LENGTH_SHORT).show()
     }
 
-    private fun setSwitchesEnabled(enabled: Boolean) {
+    private fun setControlsEnabled(enabled: Boolean) {
         fqCodelSwitch.isEnabled = enabled
         txqueuelenSwitch.isEnabled = enabled
+        bothNetSwitch.isEnabled = enabled
     }
 
-    private fun syncUiWithMode(mode: Mode) {
+    private fun clearSwitchListeners() {
         fqCodelSwitch.setOnCheckedChangeListener(null)
         txqueuelenSwitch.setOnCheckedChangeListener(null)
+        bothNetSwitch.setOnCheckedChangeListener(null)
+    }
 
-        fqCodelSwitch.isChecked = mode == Mode.FQ_CODEL
-        txqueuelenSwitch.isChecked = mode == Mode.TXQUEUELEN
-
-        setSwitchesEnabled(true)
-        status.text = if (mode != Mode.NONE) enabledNote else disabledNote
-
+    private fun attachSwitchListeners() {
         fqCodelSwitch.setOnCheckedChangeListener(fqCodelListener)
         txqueuelenSwitch.setOnCheckedChangeListener(txqueuelenListener)
+        bothNetSwitch.setOnCheckedChangeListener(bothNetListener)
+    }
+
+    private fun syncUiWithState(
+        netMode: NetMode,
+        telemetry: String,
+        overrideStatus: String? = null
+    ) {
+        clearSwitchListeners()
+
+        fqCodelSwitch.isChecked = netMode == NetMode.FQ_CODEL
+        txqueuelenSwitch.isChecked = netMode == NetMode.TXQUEUELEN
+        bothNetSwitch.isChecked = netMode == NetMode.BOTH
+
+        setControlsEnabled(true)
+        val baseLine = overrideStatus ?: if (netMode != NetMode.NONE) enabledNote else disabledNote
+        status.text = "$baseLine\n$telemetry"
+
+        attachSwitchListeners()
     }
 
     private fun showNoRootDialog() {
         if (isFinishing || isDestroyed) return
-        fqCodelSwitch.setOnCheckedChangeListener(null)
-        txqueuelenSwitch.setOnCheckedChangeListener(null)
+        clearSwitchListeners()
         fqCodelSwitch.isChecked = false
         txqueuelenSwitch.isChecked = false
-        setSwitchesEnabled(false)
+        bothNetSwitch.isChecked = false
+        setControlsEnabled(false)
         status.text = "No root access"
 
         AlertDialog.Builder(this)
@@ -328,50 +384,60 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun refreshState() {
+    private fun refreshState(overrideStatus: String? = null) {
         ioExecutor.execute {
-            val mode = activeMode()
+            val netMode = activeNetMode()
+            val telemetry = getActiveInterfaceTelemetry()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                syncUiWithMode(mode)
+                syncUiWithState(netMode, telemetry, overrideStatus)
+            }
+        }
+    }
+
+    private fun handleNetSwitchToggle(selectedMode: NetMode, isChecked: Boolean) {
+        setControlsEnabled(false)
+        if (isChecked) {
+            clearSwitchListeners()
+            fqCodelSwitch.isChecked = selectedMode == NetMode.FQ_CODEL
+            txqueuelenSwitch.isChecked = selectedMode == NetMode.TXQUEUELEN
+            bothNetSwitch.isChecked = selectedMode == NetMode.BOTH
+            attachSwitchListeners()
+        }
+
+        ioExecutor.execute {
+            if (!isChecked) {
+                applyNetOff()
+            } else {
+                when (selectedMode) {
+                    NetMode.FQ_CODEL -> applyFqCodel()
+                    NetMode.TXQUEUELEN -> applyTxqueuelen()
+                    NetMode.BOTH -> applyBothNet()
+                    NetMode.NONE -> applyNetOff()
+                }
+            }
+            val netMode = activeNetMode()
+            val telemetry = getActiveInterfaceTelemetry()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                syncUiWithState(netMode, telemetry)
             }
         }
     }
 
     private val fqCodelListener: CompoundButton.OnCheckedChangeListener =
         CompoundButton.OnCheckedChangeListener { _, isChecked ->
-            setSwitchesEnabled(false)
-            if (isChecked) {
-                txqueuelenSwitch.setOnCheckedChangeListener(null)
-                txqueuelenSwitch.isChecked = false
-                txqueuelenSwitch.setOnCheckedChangeListener(txqueuelenListener)
-            }
-            ioExecutor.execute {
-                if (isChecked) applyFqCodel() else applyOff()
-                val mode = activeMode()
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    syncUiWithMode(mode)
-                }
-            }
+            handleNetSwitchToggle(NetMode.FQ_CODEL, isChecked)
         }
 
     private val txqueuelenListener: CompoundButton.OnCheckedChangeListener =
         CompoundButton.OnCheckedChangeListener { _, isChecked ->
-            setSwitchesEnabled(false)
-            if (isChecked) {
-                fqCodelSwitch.setOnCheckedChangeListener(null)
-                fqCodelSwitch.isChecked = false
-                fqCodelSwitch.setOnCheckedChangeListener(fqCodelListener)
-            }
-            ioExecutor.execute {
-                if (isChecked) applyTxqueuelen() else applyOff()
-                val mode = activeMode()
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    syncUiWithMode(mode)
-                }
-            }
+            handleNetSwitchToggle(NetMode.TXQUEUELEN, isChecked)
+        }
+
+    private val bothNetListener: CompoundButton.OnCheckedChangeListener =
+        CompoundButton.OnCheckedChangeListener { _, isChecked ->
+            handleNetSwitchToggle(NetMode.BOTH, isChecked)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -380,12 +446,13 @@ class MainActivity : AppCompatActivity() {
 
         fqCodelSwitch = findViewById(R.id.fqCodelSwitch)
         txqueuelenSwitch = findViewById(R.id.txqueuelenSwitch)
+        bothNetSwitch = findViewById(R.id.bothNetSwitch)
         status = findViewById(R.id.statusText)
         upiCopyText = findViewById(R.id.upiCopyText)
 
         upiCopyText.setOnClickListener { copyUpiToClipboard() }
 
-        setSwitchesEnabled(false)
+        setControlsEnabled(false)
         status.text = "Checking root access..."
 
         ioExecutor.execute {
