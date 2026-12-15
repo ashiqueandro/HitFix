@@ -1,4 +1,3 @@
-<img width="1257" height="666" alt="image" src="https://github.com/user-attachments/assets/a3c456a4-0f45-4684-b879-24f056256959" /># HitFix
 
 A low-latency network optimization tool for **rooted Android** devices.
 
