@@ -69,11 +69,58 @@
             android:text="FQ-codel + txque method"
             android:textSize="16sp" />
 
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginVertical="14dp"
+            android:background="?android:attr/listDivider" />
+
+        <!-- App Internet Allowlist Controls -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/allowlistSwitch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingVertical="8dp"
+            android:text="Allowlist internet (selected apps only)"
+            android:textSize="16sp" />
+
+        <Button
+            android:id="@+id/selectAppsBtn"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Select allowed apps" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginVertical="14dp"
+            android:background="?android:attr/listDivider" />
+
+        <!-- Thermal Toggle (Independent) -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/disableThermalSwitch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:paddingVertical="8dp"
+            android:text="Disable thermal"
+            android:textSize="16sp" />
+
+        <!-- Ethernet Optimization Toggle (Independent) -->
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/ethernetOptSwitch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:paddingVertical="8dp"
+            android:text="Ethernet optimize"
+            android:textSize="16sp" />
+
         <TextView
             android:id="@+id/statusText"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="24dp"
+            android:layout_marginTop="20dp"
             android:gravity="center"
             android:textSize="14sp" />
 

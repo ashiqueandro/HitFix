@@ -3,7 +3,12 @@ package com.ashiqueandro.hitfix
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Process
+import android.widget.Button
 import android.widget.CompoundButton
 import android.widget.TextView
 import android.widget.Toast
@@ -21,6 +26,12 @@ class MainActivity : AppCompatActivity() {
         BOTH
     }
 
+    private data class AppEntry(
+        val label: String,
+        val packageName: String,
+        val uid: Int
+    )
+
     private val mobileIfaces = listOf(
         "rmnet_data0", "rmnet_data1", "rmnet_data2",
         "rmnet_data3", "rmnet_data4", "rmnet_data5", "rmnet_data6"
@@ -35,6 +46,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fqCodelSwitch: SwitchCompat
     private lateinit var txqueuelenSwitch: SwitchCompat
     private lateinit var bothNetSwitch: SwitchCompat
+    private lateinit var allowlistSwitch: SwitchCompat
+    private lateinit var selectAppsBtn: Button
+    private lateinit var disableThermalSwitch: SwitchCompat
+    private lateinit var ethernetOptSwitch: SwitchCompat
     private lateinit var status: TextView
     private lateinit var upiCopyText: TextView
 
@@ -56,6 +71,133 @@ class MainActivity : AppCompatActivity() {
     private fun checkRootAccess(): Boolean {
         val (ok, output) = runSu("id -u")
         return ok && output.lines().lastOrNull()?.trim() == "0"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveUid(pm: PackageManager, pkg: String): Int? {
+        return try {
+            val appInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                pm.getApplicationInfo(pkg, 0)
+            }
+            appInfo.uid
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun getInstalledAppsCompat(pm: PackageManager): List<ApplicationInfo> {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getInstalledApplications(
+                PackageManager.ApplicationInfoFlags.of(PackageManager.GET_META_DATA.toLong())
+            )
+        } else {
+            pm.getInstalledApplications(PackageManager.GET_META_DATA)
+        }
+    }
+
+    private fun getSavedAllowedPackages(): MutableSet<String> {
+        val prefs = getSharedPreferences("net", Context.MODE_PRIVATE)
+        return prefs.getStringSet("allowed_pkgs", emptySet())?.toMutableSet() ?: mutableSetOf()
+    }
+
+    private fun saveAllowedPackages(pkgs: Set<String>) {
+        val prefs = getSharedPreferences("net", Context.MODE_PRIVATE)
+        prefs.edit().putStringSet("allowed_pkgs", pkgs.toSet()).apply()
+    }
+
+    private fun loadInstalledApps(): List<AppEntry> {
+        val pm = packageManager
+        val apps = getInstalledAppsCompat(pm)
+        return apps
+            .filter { (it.flags and ApplicationInfo.FLAG_SYSTEM) == 0 || it.packageName == packageName }
+            .mapNotNull { app ->
+                val uid = resolveUid(pm, app.packageName) ?: return@mapNotNull null
+                val label = app.loadLabel(pm)?.toString().orEmpty().ifBlank { app.packageName }
+                AppEntry(label = label, packageName = app.packageName, uid = uid)
+            }
+            .distinctBy { it.packageName }
+            .sortedBy { it.label.lowercase() }
+    }
+
+    private fun showAppPickerDialog() {
+        ioExecutor.execute {
+            val apps = loadInstalledApps()
+            val selectedPkgs = getSavedAllowedPackages()
+            val labels = apps.map { "${it.label}\n(${it.packageName})" }.toTypedArray()
+            val checked = apps.map { it.packageName in selectedPkgs }.toBooleanArray()
+
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                AlertDialog.Builder(this)
+                    .setTitle("Select apps allowed on internet")
+                    .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                        checked[which] = isChecked
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .setNeutralButton("Clear all") { _, _ ->
+                        saveAllowedPackages(emptySet())
+                        Toast.makeText(this, "Cleared allowed apps", Toast.LENGTH_SHORT).show()
+                        if (allowlistSwitch.isChecked) {
+                            toggleAllowlist(true)
+                        }
+                    }
+                    .setPositiveButton("Save") { _, _ ->
+                        val updated = apps.indices
+                            .filter { checked[it] }
+                            .map { apps[it].packageName }
+                            .toSet()
+                        saveAllowedPackages(updated)
+                        Toast.makeText(
+                            this,
+                            "Allowed apps: ${updated.size}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        if (allowlistSwitch.isChecked) {
+                            toggleAllowlist(true)
+                        }
+                    }
+                    .show()
+            }
+        }
+    }
+
+    private fun isAllowlistActive(): Boolean {
+        val (ok, out) = runSu("iptables -L HITFIX_ALLOW -n 2>/dev/null | head -n 1")
+        return ok && out.contains("Chain HITFIX_ALLOW")
+    }
+
+    private fun applyAllowlistState(enable: Boolean) {
+        val selfUid = Process.myUid()
+        val pm = packageManager
+        val selectedPkgs = getSavedAllowedPackages()
+        val allowedUids = selectedPkgs.mapNotNull { pkg -> resolveUid(pm, pkg) }.distinct()
+
+        val ruleLines = buildList {
+            add("for bin in iptables ip6tables; do")
+            add("  command -v \$bin >/dev/null 2>&1 || continue")
+            add("  \$bin -D OUTPUT -j HITFIX_ALLOW 2>/dev/null")
+            add("  \$bin -F HITFIX_ALLOW 2>/dev/null")
+            add("  \$bin -X HITFIX_ALLOW 2>/dev/null")
+            if (enable) {
+                add("  \$bin -N HITFIX_ALLOW 2>/dev/null || continue")
+                add("  \$bin -A HITFIX_ALLOW -o lo -j RETURN")
+                add("  \$bin -A HITFIX_ALLOW -m state --state ESTABLISHED,RELATED -j RETURN 2>/dev/null || \$bin -A HITFIX_ALLOW -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN 2>/dev/null")
+                add("  \$bin -A HITFIX_ALLOW -m owner --uid-owner $selfUid -j RETURN")
+                add("  \$bin -A HITFIX_ALLOW -p udp --dport 53 -j RETURN")
+                add("  \$bin -A HITFIX_ALLOW -p tcp --dport 53 -j RETURN")
+                for (uid in allowedUids) {
+                    add("  \$bin -A HITFIX_ALLOW -m owner --uid-owner $uid -j RETURN")
+                }
+                add("  \$bin -A HITFIX_ALLOW -j DROP")
+                add("  \$bin -I OUTPUT 1 -j HITFIX_ALLOW")
+            }
+            add("done")
+        }.joinToString("\n")
+
+        runSu(ruleLines)
     }
 
     private fun detectActiveInterface(): String? {
@@ -256,6 +398,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isThermalDisabled(): Boolean {
+        val (_, out) = runSu("getprop init.svc.thermal-engine 2>/dev/null")
+        val svcState = out.lines().firstOrNull()?.trim() ?: ""
+        return svcState == "stopped"
+    }
+
+    private fun isEthernetOptimized(): Boolean {
+        val (_, out) = runSu("sysctl -n net.core.busy_poll 2>/dev/null")
+        val poll = out.lines().firstOrNull()?.trim()?.toIntOrNull() ?: 0
+        return poll >= 50
+    }
+
     private fun applyFqCodel() {
         val activeIface = detectActiveInterface() ?: return
         val targetMtu = resolveTargetMtu(activeIface)
@@ -325,6 +479,46 @@ class MainActivity : AppCompatActivity() {
         prefs.edit().remove("orig_tcp_cc").apply()
     }
 
+    private fun applyThermalState(disable: Boolean) {
+        if (disable) {
+            runSu(
+                "stop thermal-engine 2>/dev/null; " +
+                        "for c in /sys/class/thermal/cooling_device*/cur_state; do " +
+                        "[ -w \"\$c\" ] && echo 0 > \"\$c\" 2>/dev/null; done"
+            )
+        } else {
+            runSu("start thermal-engine 2>/dev/null")
+        }
+    }
+
+    private fun applyEthernetOptimize(enable: Boolean) {
+        if (enable) {
+            runSu(
+                "[ -f /proc/irq/321/smp_affinity ] && echo 10 > /proc/irq/321/smp_affinity 2>/dev/null; " +
+                        "[ -f /sys/class/net/eth0/queues/rx-0/rps_cpus ] && echo 10 > /sys/class/net/eth0/queues/rx-0/rps_cpus 2>/dev/null; " +
+                        "for state in /sys/devices/system/cpu/cpu4/cpuidle/state*/disable; do " +
+                        "[ -f \"\$state\" ] && echo 1 > \"\$state\" 2>/dev/null; " +
+                        "done; " +
+                        "if [ -f /sys/devices/system/cpu/cpu4/cpufreq/cpuinfo_max_freq ] && [ -f /sys/devices/system/cpu/cpu4/cpufreq/scaling_min_freq ]; then " +
+                        "cat /sys/devices/system/cpu/cpu4/cpufreq/cpuinfo_max_freq > /sys/devices/system/cpu/cpu4/cpufreq/scaling_min_freq 2>/dev/null; " +
+                        "fi; " +
+                        "sysctl -w net.core.busy_poll=50 net.core.busy_read=50 2>/dev/null"
+            )
+        } else {
+            runSu(
+                "[ -f /proc/irq/321/smp_affinity ] && echo 03 > /proc/irq/321/smp_affinity 2>/dev/null; " +
+                        "[ -f /sys/class/net/eth0/queues/rx-0/rps_cpus ] && echo 00 > /sys/class/net/eth0/queues/rx-0/rps_cpus 2>/dev/null; " +
+                        "for state in /sys/devices/system/cpu/cpu4/cpuidle/state*/disable; do " +
+                        "[ -f \"\$state\" ] && echo 0 > \"\$state\" 2>/dev/null; " +
+                        "done; " +
+                        "if [ -f /sys/devices/system/cpu/cpu4/cpufreq/cpuinfo_min_freq ] && [ -f /sys/devices/system/cpu/cpu4/cpufreq/scaling_min_freq ]; then " +
+                        "cat /sys/devices/system/cpu/cpu4/cpufreq/cpuinfo_min_freq > /sys/devices/system/cpu/cpu4/cpufreq/scaling_min_freq 2>/dev/null; " +
+                        "fi; " +
+                        "sysctl -w net.core.busy_poll=0 net.core.busy_read=0 2>/dev/null"
+            )
+        }
+    }
+
     private fun copyUpiToClipboard() {
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboard.setPrimaryClip(ClipData.newPlainText("Donate UPI ID", donateUpiId))
@@ -335,22 +529,35 @@ class MainActivity : AppCompatActivity() {
         fqCodelSwitch.isEnabled = enabled
         txqueuelenSwitch.isEnabled = enabled
         bothNetSwitch.isEnabled = enabled
+        allowlistSwitch.isEnabled = enabled
+        selectAppsBtn.isEnabled = enabled
+        disableThermalSwitch.isEnabled = enabled
+        ethernetOptSwitch.isEnabled = enabled
     }
 
     private fun clearSwitchListeners() {
         fqCodelSwitch.setOnCheckedChangeListener(null)
         txqueuelenSwitch.setOnCheckedChangeListener(null)
         bothNetSwitch.setOnCheckedChangeListener(null)
+        allowlistSwitch.setOnCheckedChangeListener(null)
+        disableThermalSwitch.setOnCheckedChangeListener(null)
+        ethernetOptSwitch.setOnCheckedChangeListener(null)
     }
 
     private fun attachSwitchListeners() {
         fqCodelSwitch.setOnCheckedChangeListener(fqCodelListener)
         txqueuelenSwitch.setOnCheckedChangeListener(txqueuelenListener)
         bothNetSwitch.setOnCheckedChangeListener(bothNetListener)
+        allowlistSwitch.setOnCheckedChangeListener(allowlistListener)
+        disableThermalSwitch.setOnCheckedChangeListener(thermalListener)
+        ethernetOptSwitch.setOnCheckedChangeListener(ethernetOptListener)
     }
 
     private fun syncUiWithState(
         netMode: NetMode,
+        allowlistActive: Boolean,
+        thermalOff: Boolean,
+        ethernetOptActive: Boolean,
         telemetry: String,
         overrideStatus: String? = null
     ) {
@@ -359,9 +566,18 @@ class MainActivity : AppCompatActivity() {
         fqCodelSwitch.isChecked = netMode == NetMode.FQ_CODEL
         txqueuelenSwitch.isChecked = netMode == NetMode.TXQUEUELEN
         bothNetSwitch.isChecked = netMode == NetMode.BOTH
+        allowlistSwitch.isChecked = allowlistActive
+        disableThermalSwitch.isChecked = thermalOff
+        ethernetOptSwitch.isChecked = ethernetOptActive
 
         setControlsEnabled(true)
-        val baseLine = overrideStatus ?: if (netMode != NetMode.NONE) enabledNote else disabledNote
+        val allowCount = getSavedAllowedPackages().size
+        val baseLine = overrideStatus ?: when {
+            allowlistActive -> "Allowlist ON ($allowCount apps)."
+            netMode != NetMode.NONE -> enabledNote
+            thermalOff -> "Thermal engine stopped."
+            else -> disabledNote
+        }
         status.text = "$baseLine\n$telemetry"
 
         attachSwitchListeners()
@@ -373,6 +589,9 @@ class MainActivity : AppCompatActivity() {
         fqCodelSwitch.isChecked = false
         txqueuelenSwitch.isChecked = false
         bothNetSwitch.isChecked = false
+        allowlistSwitch.isChecked = false
+        disableThermalSwitch.isChecked = false
+        ethernetOptSwitch.isChecked = false
         setControlsEnabled(false)
         status.text = "No root access"
 
@@ -387,10 +606,20 @@ class MainActivity : AppCompatActivity() {
     private fun refreshState(overrideStatus: String? = null) {
         ioExecutor.execute {
             val netMode = activeNetMode()
+            val allowlistActive = isAllowlistActive()
+            val thermalOff = isThermalDisabled()
+            val ethernetOptActive = isEthernetOptimized()
             val telemetry = getActiveInterfaceTelemetry()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                syncUiWithState(netMode, telemetry, overrideStatus)
+                syncUiWithState(
+                    netMode,
+                    allowlistActive,
+                    thermalOff,
+                    ethernetOptActive,
+                    telemetry,
+                    overrideStatus
+                )
             }
         }
     }
@@ -417,10 +646,85 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             val netMode = activeNetMode()
+            val allowlistActive = isAllowlistActive()
+            val thermalOff = isThermalDisabled()
+            val ethernetOptActive = isEthernetOptimized()
             val telemetry = getActiveInterfaceTelemetry()
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                syncUiWithState(netMode, telemetry)
+                syncUiWithState(
+                    netMode,
+                    allowlistActive,
+                    thermalOff,
+                    ethernetOptActive,
+                    telemetry
+                )
+            }
+        }
+    }
+
+    private fun toggleAllowlist(enable: Boolean) {
+        setControlsEnabled(false)
+        ioExecutor.execute {
+            applyAllowlistState(enable)
+            val netMode = activeNetMode()
+            val allowlistActive = isAllowlistActive()
+            val thermalOff = isThermalDisabled()
+            val ethernetOptActive = isEthernetOptimized()
+            val telemetry = getActiveInterfaceTelemetry()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                syncUiWithState(
+                    netMode,
+                    allowlistActive,
+                    thermalOff,
+                    ethernetOptActive,
+                    telemetry
+                )
+            }
+        }
+    }
+
+    private fun setThermalStateAsync(disable: Boolean) {
+        setControlsEnabled(false)
+        ioExecutor.execute {
+            applyThermalState(disable)
+            val netMode = activeNetMode()
+            val allowlistActive = isAllowlistActive()
+            val thermalOff = isThermalDisabled()
+            val ethernetOptActive = isEthernetOptimized()
+            val telemetry = getActiveInterfaceTelemetry()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                syncUiWithState(
+                    netMode,
+                    allowlistActive,
+                    thermalOff,
+                    ethernetOptActive,
+                    telemetry
+                )
+            }
+        }
+    }
+
+    private fun setEthernetOptimizeAsync(enable: Boolean) {
+        setControlsEnabled(false)
+        ioExecutor.execute {
+            applyEthernetOptimize(enable)
+            val netMode = activeNetMode()
+            val allowlistActive = isAllowlistActive()
+            val thermalOff = isThermalDisabled()
+            val ethernetOptActive = isEthernetOptimized()
+            val telemetry = getActiveInterfaceTelemetry()
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                syncUiWithState(
+                    netMode,
+                    allowlistActive,
+                    thermalOff,
+                    ethernetOptActive,
+                    telemetry
+                )
             }
         }
     }
@@ -440,6 +744,55 @@ class MainActivity : AppCompatActivity() {
             handleNetSwitchToggle(NetMode.BOTH, isChecked)
         }
 
+    private val allowlistListener: CompoundButton.OnCheckedChangeListener =
+        CompoundButton.OnCheckedChangeListener { _, isChecked ->
+            toggleAllowlist(isChecked)
+        }
+
+    private val thermalListener: CompoundButton.OnCheckedChangeListener =
+        CompoundButton.OnCheckedChangeListener { _, isChecked ->
+            if (!isChecked) {
+                setThermalStateAsync(false)
+                return@OnCheckedChangeListener
+            }
+
+            clearSwitchListeners()
+            disableThermalSwitch.isChecked = false
+            attachSwitchListeners()
+
+            AlertDialog.Builder(this)
+                .setTitle("Thermal warning")
+                .setMessage("Use a mobile cooler or USB fan after enabling this option. Disabling thermal can overheat and harm the processor.")
+                .setCancelable(false)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("OK") { _, _ ->
+                    setThermalStateAsync(true)
+                }
+                .show()
+        }
+
+    private val ethernetOptListener: CompoundButton.OnCheckedChangeListener =
+        CompoundButton.OnCheckedChangeListener { _, isChecked ->
+            if (!isChecked) {
+                setEthernetOptimizeAsync(false)
+                return@OnCheckedChangeListener
+            }
+
+            clearSwitchListeners()
+            ethernetOptSwitch.isChecked = false
+            attachSwitchListeners()
+
+            AlertDialog.Builder(this)
+                .setTitle("Ethernet notice")
+                .setMessage("This option is only for Ethernet users.")
+                .setCancelable(false)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("OK") { _, _ ->
+                    setEthernetOptimizeAsync(true)
+                }
+                .show()
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -447,10 +800,15 @@ class MainActivity : AppCompatActivity() {
         fqCodelSwitch = findViewById(R.id.fqCodelSwitch)
         txqueuelenSwitch = findViewById(R.id.txqueuelenSwitch)
         bothNetSwitch = findViewById(R.id.bothNetSwitch)
+        allowlistSwitch = findViewById(R.id.allowlistSwitch)
+        selectAppsBtn = findViewById(R.id.selectAppsBtn)
+        disableThermalSwitch = findViewById(R.id.disableThermalSwitch)
+        ethernetOptSwitch = findViewById(R.id.ethernetOptSwitch)
         status = findViewById(R.id.statusText)
         upiCopyText = findViewById(R.id.upiCopyText)
 
         upiCopyText.setOnClickListener { copyUpiToClipboard() }
+        selectAppsBtn.setOnClickListener { showAppPickerDialog() }
 
         setControlsEnabled(false)
         status.text = "Checking root access..."
